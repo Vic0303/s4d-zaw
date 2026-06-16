@@ -2,7 +2,8 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 def collate_fn(data_list):
-    MAX_EVENTS = 1500
+    # Bezpiecznik na anomalie. Obejmie całe słowa, a utnie tylko glitche sprzętowe.
+    MAX_EVENTS = 4000 
     
     data_list = [d for d in data_list if d is not None]
     if len(data_list) == 0:
@@ -11,6 +12,7 @@ def collate_fn(data_list):
     channels_list = []
     polarities_list = []
     dt_list = []
+    y_list = []
 
     for data in data_list:
         timestamps = data['timestamps'][:MAX_EVENTS]
@@ -23,6 +25,7 @@ def collate_fn(data_list):
         channels_list.append(channels)
         polarities_list.append(polarities)
         dt_list.append(dt_sec.unsqueeze(-1))
+        y_list.append(data['y'])
 
     channels_padded = pad_sequence(channels_list, batch_first=True, padding_value=0)
     polarities_padded = pad_sequence(polarities_list, batch_first=True, padding_value=0)
@@ -34,23 +37,12 @@ def collate_fn(data_list):
     mask = torch.arange(max_len)[None, :] < lengths[:, None]
     mask = mask.float()
 
-    y = torch.tensor([data['y'] for data in data_list], dtype=torch.long)
-
-    cls_list = [d["cls_vec"] for d in data_list]
-    conf_list = [d["conf_vec"] for d in data_list]
-
-    cls_all = torch.cat(cls_list)
-    cls_mode = torch.mode(cls_all).values
-
-    conf_vec = pad_sequence(conf_list, batch_first=True, padding_value=0.0)
-    cls_vec = pad_sequence(cls_list, batch_first=True, padding_value=int(cls_mode))
+    y = torch.tensor(y_list, dtype=torch.long)
 
     return {
         "channels": channels_padded,
         "polarities": polarities_padded,
         "dt": dt_padded,
         "mask": mask,
-        "y": y,
-        "cls_vec": cls_vec,
-        "conf_vec": conf_vec
+        "y": y
     }

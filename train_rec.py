@@ -1,185 +1,129 @@
-import glob, os
-import random
-import torch
-import datetime
+import os
 import numpy as np
-from torch.utils.data import DataLoader
-from tqdm import tqdm
-from pathlib import Path
+import torch
+from torch.utils.data import Dataset
+from dataset.utils.nas_loader import nas_loader
 
-from dataset.nas import SpikingDS
-from configs.build_config import build_config
-from dataset.collate_fn import collate_fn
-from models.networks.s4d_recognition import NeuromorphicAudioS4D
+WORDS_COMM = [
+    "yes", "no", "up", "down", "left",
+    "right", "on", "off", "stop", "go", "unknown"
+]
 
-OPTIMIZER_TYPE = "adam"
-LR = 1e-3
-WEIGHT_DECAY = 1e-4
-USE_COSINE_SCHEDULER = True
-EPOCHS = 5
-SGD_MOMENTUM = 0.9
-BATCH_SIZE = 4
-DATA_FRACTION = 0.25
+WORDS_ALL = [
+    "backward", "bed", "bird", "cat", "dog",
+    "down", "eight", "five", "follow", "forward",
+    "four", "go", "happy", "house", "learn",
+    "left", "marvin", "nine", "no", "off",
+    "on", "one",  "right", "seven", "sheila",
+    "six", "stop", "three",  "tree", "two",
+    "up", "visual", "wow", "yes", "zero"
+]
 
-SEED = 42
+WORD_COMM_TO_CLASS = {w: i for i, w in enumerate(WORDS_COMM)}
+WORD_ALL_TO_CLASS = {w: i for i, w in enumerate(WORDS_ALL)}
 
-def file_key(path_str: str) -> str:
-    p = Path(path_str)
-    return f"{p.parent.name}/{p.stem}"
+class SpikingDS(Dataset):
+    def __init__(self, files, cfg, train: bool = False):
+        self.files = files
+        self.cfg = cfg
+        self.train = train
 
-def move_to_device(batch, device):
-    return {k: v.to(device, non_blocking=True) if torch.is_tensor(v) else v for k, v in batch.items()}
-
-def train_one_epoch(model, dataloader, criterion, optimizer, device):
-    model.train()
-    total_loss = 0.0
-    correct = 0
-    total = 0
-
-    for batch in tqdm(dataloader, desc="Training"):
-        if not batch: 
-            continue
-        batch = move_to_device(batch, device)
-
-        optimizer.zero_grad()
-        logits = model(
-            channels=batch["channels"],
-            polarities=batch["polarities"],
-            dt=batch["dt"],
-            mask=batch["mask"]
-        )
-        loss = criterion(logits, batch["y"])
-        loss.backward()
-        optimizer.step()
-
-        total_loss += loss.item() * batch["y"].size(0)
-        preds = logits.argmax(dim=1)
-        correct += (preds == batch["y"]).sum().item()
-        total += batch["y"].size(0)
-
-    return total_loss / total, correct / total
-
-def evaluate(model, dataloader, criterion, device):
-    model.eval()
-    total_loss = 0.0
-    correct = 0
-    total = 0
-
-    with torch.no_grad():
-        for batch in tqdm(dataloader, desc="Evaluating"):
-            if not batch: 
-                continue
-            batch = move_to_device(batch, device)
-            logits = model(
-                channels=batch["channels"],
-                polarities=batch["polarities"],
-                dt=batch["dt"],
-                mask=batch["mask"]
-            )
-            loss = criterion(logits, batch["y"])
-
-            total_loss += loss.item() * batch["y"].size(0)
-            preds = logits.argmax(dim=1)
-            correct += (preds == batch["y"]).sum().item()
-            total += batch["y"].size(0)
-
-    return total_loss / total, correct / total
-
-if __name__ == '__main__':
-    random.seed(SEED)
-    torch.manual_seed(SEED)
-    torch.cuda.manual_seed_all(SEED)
-
-    all_paths = glob.glob(f"{Path.home()}/Datasets/NAS_GSC/dataset_aedat/*/*")
-    files = [f for f in all_paths if os.path.isfile(f)]
-
-    test_list_path = f"{Path.home()}/Datasets/NAS_GSC/dataset_aedat/testing_list.txt"
-    val_list_path = f"{Path.home()}/Datasets/NAS_GSC/dataset_aedat/validation_list.txt"
-
-    if os.path.exists(test_list_path) and os.path.exists(val_list_path):
-        testing_list = np.loadtxt(test_list_path, dtype=str)
-        validation_list = np.loadtxt(val_list_path, dtype=str)
-        
-        testing_set = set(np.atleast_1d(testing_list))
-        validation_set = set(np.atleast_1d(validation_list))
-        
-        train_files = [f for f in files if file_key(f) not in testing_set and file_key(f) not in validation_set]
-        test_files = [f for f in files if file_key(f) in testing_set]
-        val_files = [f for f in files if file_key(f) in validation_set]
-    else:
-        random.shuffle(files)
-        num_files = len(files)
-        train_end = int(num_files * 0.8)
-        val_end = int(num_files * 0.9)
-        
-        train_files = files[:train_end]
-        val_files = files[train_end:val_end]
-        test_files = files[val_end:]
-
-    random.shuffle(train_files)
-    random.shuffle(val_files)
-    random.shuffle(test_files)
-
-    train_files = train_files[:int(len(train_files) * DATA_FRACTION)]
-    val_files = val_files[:int(len(val_files) * DATA_FRACTION)]
-    test_files = test_files[:int(len(test_files) * DATA_FRACTION)]
-
-    print(f"Train: {len(train_files)} | Val: {len(val_files)} | Test: {len(test_files)}")
+    def __len__(self) -> int:
+        return len(self.files)
     
-    cfg = build_config()
+    def apply_lif_filter(self, timestamps, channels, polarities):
+        if not getattr(self.cfg.dataset, 'use_filtration', False):
+            return timestamps, channels, polarities
 
-    train_ds = SpikingDS(train_files, cfg)
-    test_ds  = SpikingDS(test_files, cfg)
-    val_ds   = SpikingDS(val_files, cfg)
+        ts = timestamps.numpy()
+        ch = channels.numpy()
+        pol = polarities.numpy()
+        
+        lif_indices = ch * 2 + pol
+        
+        num_events = len(ts)
+        keep_mask = np.zeros(num_events, dtype=bool)
+        
+        num_states = int(lif_indices.max() + 1) if num_events > 0 else 0
+        last_times = np.zeros(num_states, dtype=np.float32)
+        potentials = np.zeros(num_states, dtype=np.float32)
+        
+        thresholds = np.array(self.cfg.dataset.thresholds)
+        div_factor = self.cfg.dataset.div_factor
+        weight = self.cfg.dataset.weight
+        shift_val = 1 << div_factor
+        
+        for i in range(num_events):
+            t = ts[i]
+            idx = lif_indices[i]
+            
+            th = thresholds[idx] if idx < len(thresholds) else thresholds[-1]
+            
+            delta_t = t - last_times[idx]
+            decay = np.floor(delta_t / shift_val)
+            
+            pot = max(0.0, potentials[idx] - decay) + weight
+            last_times[idx] = t
+            
+            if pot >= th:
+                keep_mask[i] = True
+                potentials[idx] = 0.0
+            else:
+                potentials[idx] = pot
+                
+        return timestamps[keep_mask], channels[keep_mask], polarities[keep_mask]
 
-    train_dl = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=4, pin_memory=True, persistent_workers=True, collate_fn=collate_fn)
-    test_dl = DataLoader(test_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=4, pin_memory=True, persistent_workers=True, collate_fn=collate_fn)
-    val_dl = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=4, pin_memory=True, persistent_workers=True, collate_fn=collate_fn)
+    def __getitem__(self, index):
+        data_file = self.files[index]
+        y = self.filename_to_class(data_file)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        addr, ts = nas_loader(data_file, self.cfg.nas)
 
-    model = NeuromorphicAudioS4D(
-        num_channels=cfg.dataset.num_channels,
-        d_model=128,
-        num_classes=11 if cfg.dataset.version == 'commands' else 35,
-        n_layers=4,
-        d_state=64,
-        dropout=0.1
-    ).to(device)
+        pos = torch.from_numpy(np.column_stack((ts, addr))).float()
+        pos[:, 0] = torch.round(pos[:, 0])
+        pos = pos[pos[:, 0] < 2 * self.cfg.dataset.time_window]
 
-    criterion = torch.nn.CrossEntropyLoss()
+        if self.cfg.dataset.cochlea == 'left':
+            pos = pos[pos[:, 1] < self.cfg.dataset.num_channels * 2]
+        elif self.cfg.dataset.cochlea == 'right':
+            pos = pos[pos[:, 1] >= self.cfg.dataset.num_channels * 2]
 
-    if OPTIMIZER_TYPE.lower() == "adam":
-        optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
-    elif OPTIMIZER_TYPE.lower() == "sgd":
-        optimizer = torch.optim.SGD(model.parameters(), lr=LR, momentum=SGD_MOMENTUM, weight_decay=WEIGHT_DECAY)
-    else:
-        raise ValueError(f"Unknown optimizer: {OPTIMIZER_TYPE}")
+        if len(pos) < 2:
+            return self.__getitem__((index + 1) % len(self))
 
-    scheduler = None
-    if USE_COSINE_SCHEDULER:
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS, eta_min=1e-6)
+        timestamps = pos[:, 0]
+        addrs = pos[:, 1].long()
 
-    folder_path = f"results/recognition/{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    os.makedirs(folder_path, exist_ok=True)
-    best_val_acc = 0.0
+        coch = (addrs >= self.cfg.dataset.num_channels * 2).long()  
+        local = addrs % (self.cfg.dataset.num_channels * 2)                          
+        
+        polarities = torch.where(local % 2 == 0, 0, 1).long()
+        channels = (local // 2).long()
 
-    for epoch in range(EPOCHS):
-        train_loss, train_acc = train_one_epoch(model, train_dl, criterion, optimizer, device)
-        print(f"Epoch {epoch+1}/{EPOCHS} | Train Loss: {train_loss:.4f} | Train Acc: {train_acc*100:.2f}%")
+        if self.cfg.dataset.stereo and self.cfg.dataset.cochlea == "both":
+            channels = channels + coch * self.cfg.dataset.num_channels
+        
+        timestamps, channels, polarities = self.apply_lif_filter(timestamps, channels, polarities)
 
-        val_loss, val_acc = evaluate(model, val_dl, criterion, device)
-        print(f"Epoch {epoch+1}/{EPOCHS} | Val Loss: {val_loss:.4f} | Val Acc: {val_acc*100:.2f}%")
+        if len(timestamps) < 2:
+            return self.__getitem__((index + 1) % len(self))
 
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
-            torch.save(model.state_dict(), os.path.join(folder_path, "best_model.pth"))
-            print(f"New best model saved with Val Acc: {best_val_acc*100:.2f}%")
+        # Wersja odchudzona - przekazujemy tylko to, czego realnie potrzebuje klasyfikator
+        return {
+            'timestamps': timestamps,
+            'channels': channels,
+            'polarities': polarities,
+            'y': y,
+            'file': data_file
+        }
 
-        if scheduler is not None:
-            scheduler.step()
-
-    print("Testing best model on test set...")
-    model.load_state_dict(torch.load(os.path.join(folder_path, "best_model.pth")))
-    test_loss, test_acc = evaluate(model, test_dl, criterion, device)
-    print(f"Test Loss: {test_loss:.4f} | Test Acc: {test_acc*100:.2f}%")
+    def filename_to_class(self, fname):
+        from pathlib import Path
+        word = Path(fname).parent.name
+        
+        if self.cfg.dataset.version == 'commands':
+            if word not in WORD_COMM_TO_CLASS:
+                word = 'unknown'
+            return WORD_COMM_TO_CLASS.get(word)
+        else:
+            return WORD_ALL_TO_CLASS.get(word)
